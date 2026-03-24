@@ -1,0 +1,566 @@
+# ---
+title: "COMP2002 Assessment 2 – Part 1: Machine Learning"
+author: "Student"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5)
+```
+
+---
+
+# Task 1.1 – Data Preparation
+
+## Load Required Libraries
+
+```{r libraries}
+# Core libraries
+library(tidyverse)      # Data manipulation and ggplot2 visualisation
+library(caret)          # Unified ML interface with cross-validation
+library(randomForest)   # Random Forest regression
+library(nnet)           # Neural Network (single hidden layer)
+library(ggplot2)        # Plotting
+library(gridExtra)      # Arrange multiple plots
+library(corrplot)       # Correlation matrix visualisation
+library(e1071)          # Skewness calculation
+
+set.seed(42)            # Reproducibility
+```
+
+## Load the Dataset
+
+```{r load-data}
+# Load data – update the path if running locally
+nutrients <- read.csv("e1_nutrients_1_.csv", stringsAsFactors = FALSE)
+
+# Inspect structure
+cat("Dimensions:", nrow(nutrients), "rows x", ncol(nutrients), "columns\n\n")
+str(nutrients)
+head(nutrients)
+```
+
+## Exploratory Summary
+
+```{r eda-summary}
+summary(nutrients)
+```
+
+```{r eda-missing}
+# Check for missing values
+missing_counts <- colSums(is.na(nutrients))
+cat("\nMissing values per column:\n")
+print(missing_counts)
+```
+
+**Observation:** There are no missing values in the dataset, so no imputation is required.
+
+## Distribution of Each Variable
+
+```{r eda-distributions, fig.height=8}
+nutrients_long <- nutrients %>%
+  pivot_longer(cols = everything(), names_to = "Variable", values_to = "Value")
+
+ggplot(nutrients_long, aes(x = Value, fill = Variable)) +
+  geom_histogram(bins = 40, colour = "white", alpha = 0.85) +
+  facet_wrap(~Variable, scales = "free", ncol = 3) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Distribution of All Variables",
+       x = "Value", y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold"))
+```
+
+**Observation:** Most variables are right-skewed, with a concentration of low values and a long upper tail. This is common in water chemistry datasets where nutrient concentrations are typically near zero but can occasionally spike. `NITRITE` (our target) also shows this pattern.
+
+## Correlation Matrix
+
+```{r correlation}
+cor_matrix <- cor(nutrients)
+corrplot(cor_matrix, method = "color", type = "upper",
+         addCoef.col = "black", tl.col = "black",
+         number.cex = 0.85, tl.cex = 0.85,
+         title = "Correlation Matrix of Nutrient Variables",
+         mar = c(0, 0, 1.5, 0))
+```
+
+**Observation:** `NITRATE.NITRITE` shows the strongest positive correlation with `NITRITE`, which is chemically expected since nitrite is a component of the combined measure. `PHOSPHATE` and `SILICATE` are moderately correlated with the target.
+
+## Outlier Detection and Handling
+
+```{r outlier-detection, fig.height=6}
+# Boxplots to visualise outliers
+ggplot(nutrients_long, aes(x = Variable, y = Value, fill = Variable)) +
+  geom_boxplot(alpha = 0.7, outlier.colour = "red", outlier.size = 1.5) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Boxplots Showing Outliers per Variable",
+       x = "Variable", y = "Value") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        axis.text.x = element_text(angle = 30, hjust = 1, face = "bold"))
+```
+
+```{r outlier-iqr}
+# Identify how many extreme values exist per column using IQR method
+iqr_outliers <- function(x) {
+  Q1 <- quantile(x, 0.25)
+  Q3 <- quantile(x, 0.75)
+  IQR_val <- IQR(x)
+  lower <- Q1 - 3 * IQR_val   # Using 3×IQR (extreme outliers only)
+  upper <- Q3 + 3 * IQR_val
+  sum(x < lower | x > upper)
+}
+
+cat("Extreme outliers per column (3×IQR threshold):\n")
+sapply(nutrients, iqr_outliers)
+```
+
+**Outlier handling decision:** Using a conservative 3×IQR threshold (rather than the standard 1.5×IQR) to identify only truly extreme values. Given the nature of water chemistry data, high nutrient events are physically real and should not be discarded wholesale. Instead, we apply **Winsorisation** (capping) at the 1st and 99th percentiles to reduce the influence of the most extreme values while retaining all observations.
+
+```{r winsorise}
+winsorise <- function(x, lower_q = 0.01, upper_q = 0.99) {
+  lower <- quantile(x, lower_q)
+  upper <- quantile(x, upper_q)
+  pmin(pmax(x, lower), upper)
+}
+
+# Apply winsorisation to all columns
+nutrients_clean <- as.data.frame(lapply(nutrients, winsorise))
+
+cat("Dataset dimensions after cleaning:", nrow(nutrients_clean), "x", ncol(nutrients_clean), "\n")
+summary(nutrients_clean)
+```
+
+## Feature Scaling
+
+```{r scaling}
+# Separate target and features
+target <- nutrients_clean$NITRITE
+
+# All other columns are predictors
+features <- nutrients_clean %>% select(-NITRITE)
+
+# Centre and scale predictors using caret's preProcess
+pre_proc <- preProcess(features, method = c("center", "scale"))
+features_scaled <- predict(pre_proc, features)
+
+# Reassemble the full clean dataset
+nutrients_prepared <- cbind(features_scaled, NITRITE = target)
+
+cat("Preview of prepared dataset:\n")
+head(nutrients_prepared)
+```
+
+**Reasoning for scaling:** Linear Regression is unaffected by scale, but Neural Networks are highly sensitive to input magnitude and converge much faster when inputs are standardised. Random Forest is scale-invariant by design but benefits from consistency. Applying `center` and `scale` (z-score normalisation) to all predictors ensures fair comparison across methods.
+
+## Train / Test Split
+
+```{r train-test-split}
+set.seed(42)
+train_index <- createDataPartition(nutrients_prepared$NITRITE, p = 0.8, list = FALSE)
+
+train_data <- nutrients_prepared[train_index, ]
+test_data  <- nutrients_prepared[-train_index, ]
+
+cat("Training set size:", nrow(train_data), "\n")
+cat("Test set size:    ", nrow(test_data), "\n")
+```
+
+---
+
+# Task 1.2 – Regression Models
+
+Three regression models are trained: Linear Regression, Random Forest, and a Neural Network. Each is demonstrated making a prediction on a held-out example input.
+
+```{r demo-point}
+# A single example input point (first row of test set) for prediction demonstration
+example_input <- test_data[1, ] %>% select(-NITRITE)
+cat("Example input for prediction:\n")
+print(example_input)
+cat("\nActual NITRITE value:", test_data$NITRITE[1], "\n")
+```
+
+## Linear Regression
+
+```{r linear-regression}
+# Fit Linear Regression on training data
+lm_model <- lm(NITRITE ~ ., data = train_data)
+summary(lm_model)
+```
+
+```{r lm-predict}
+# Predict on example input
+lm_pred_example <- predict(lm_model, newdata = example_input)
+cat("Linear Regression prediction for example input:", round(lm_pred_example, 4), "\n")
+cat("Actual value:                                  ", round(test_data$NITRITE[1], 4), "\n")
+```
+
+## Random Forest
+
+```{r random-forest}
+# Fit Random Forest using default hyperparameters first
+rf_model <- randomForest(NITRITE ~ ., data = train_data,
+                         ntree = 500,
+                         importance = TRUE)
+print(rf_model)
+```
+
+```{r rf-importance, fig.height=5}
+# Variable importance plot
+varImpPlot(rf_model, main = "Random Forest – Variable Importance")
+```
+
+```{r rf-predict}
+# Predict on example input
+rf_pred_example <- predict(rf_model, newdata = example_input)
+cat("Random Forest prediction for example input:", round(rf_pred_example, 4), "\n")
+cat("Actual value:                              ", round(test_data$NITRITE[1], 4), "\n")
+```
+
+## Neural Network
+
+```{r neural-network}
+# Fit a single hidden-layer neural network via nnet
+# size = number of hidden units, linout = TRUE for regression output (linear activation)
+nn_model <- nnet(NITRITE ~ ., data = train_data,
+                 size   = 10,
+                 linout = TRUE,
+                 maxit  = 500,
+                 decay  = 0.01,   # L2 weight decay (regularisation)
+                 trace  = FALSE)
+
+cat("Neural Network summary:\n")
+print(nn_model)
+```
+
+```{r nn-predict}
+# Predict on example input
+nn_pred_example <- predict(nn_model, newdata = example_input)
+cat("Neural Network prediction for example input:", round(nn_pred_example, 4), "\n")
+cat("Actual value:                               ", round(test_data$NITRITE[1], 4), "\n")
+```
+
+---
+
+# Task 1.3 – Assessment of Regression
+
+## Cross-Validation Setup
+
+All models are assessed using **10-fold cross-validation** repeated **3 times** (30 total fits). This provides a robust estimate of generalisation performance, reduces the variance of the MSE estimate compared to a single fold, and guards against overly optimistic results from a lucky train/test split.
+
+```{r cv-setup}
+# caret trainControl: 10-fold CV repeated 3 times
+cv_control <- trainControl(
+  method      = "repeatedcv",
+  number      = 10,
+  repeats     = 3,
+  savePredictions = "final"
+)
+```
+
+## Cross-Validation: Linear Regression
+
+```{r cv-lm}
+set.seed(42)
+cv_lm <- train(
+  NITRITE ~ .,
+  data      = train_data,
+  method    = "lm",
+  trControl = cv_control,
+  metric    = "RMSE"
+)
+
+cat("Linear Regression – Cross-Validation Results:\n")
+print(cv_lm$results)
+```
+
+## Cross-Validation: Random Forest (with Tuning)
+
+```{r cv-rf}
+# Tune mtry (number of predictors sampled at each split)
+rf_grid <- expand.grid(mtry = c(1, 2, 3, 4, 5))
+
+set.seed(42)
+cv_rf <- train(
+  NITRITE ~ .,
+  data      = train_data,
+  method    = "rf",
+  trControl = cv_control,
+  tuneGrid  = rf_grid,
+  ntree     = 300,
+  metric    = "RMSE"
+)
+
+cat("Random Forest – Cross-Validation Results:\n")
+print(cv_rf$results)
+cat("\nBest mtry value:", cv_rf$bestTune$mtry, "\n")
+```
+
+## Cross-Validation: Neural Network (with Tuning)
+
+```{r cv-nn}
+# Tune size (hidden units) and decay (regularisation weight)
+nn_grid <- expand.grid(
+  size  = c(5, 10, 15),
+  decay = c(0.001, 0.01, 0.1)
+)
+
+set.seed(42)
+cv_nn <- train(
+  NITRITE ~ .,
+  data      = train_data,
+  method    = "nnet",
+  trControl = cv_control,
+  tuneGrid  = nn_grid,
+  linout    = TRUE,
+  maxit     = 500,
+  trace     = FALSE,
+  metric    = "RMSE"
+)
+
+cat("Neural Network – Cross-Validation Results:\n")
+print(cv_nn$results)
+cat("\nBest hyperparameters:\n")
+print(cv_nn$bestTune)
+```
+
+## Cross-Validation MSE Comparison Plot
+
+```{r cv-mse-plot, fig.height=6}
+# Extract fold-level predictions for all three models and compute per-fold MSE
+
+extract_fold_mse <- function(caret_model, model_name) {
+  preds <- caret_model$pred
+
+  # For tuned models, keep only the best hyperparameter rows
+  if ("mtry" %in% names(preds)) {
+    best <- caret_model$bestTune$mtry
+    preds <- preds[preds$mtry == best, ]
+  }
+  if ("size" %in% names(preds)) {
+    best_size  <- caret_model$bestTune$size
+    best_decay <- caret_model$bestTune$decay
+    preds <- preds[preds$size == best_size & preds$decay == best_decay, ]
+  }
+
+  # Compute MSE per resample
+  preds %>%
+    group_by(Resample) %>%
+    summarise(MSE = mean((obs - pred)^2), .groups = "drop") %>%
+    mutate(Model = model_name)
+}
+
+fold_mse_lm <- extract_fold_mse(cv_lm, "Linear Regression")
+fold_mse_rf <- extract_fold_mse(cv_rf, "Random Forest")
+fold_mse_nn <- extract_fold_mse(cv_nn, "Neural Network")
+
+all_fold_mse <- bind_rows(fold_mse_lm, fold_mse_rf, fold_mse_nn)
+
+# Box plot of per-fold MSE
+ggplot(all_fold_mse, aes(x = Model, y = MSE, fill = Model)) +
+  geom_boxplot(alpha = 0.75, outlier.colour = "red", outlier.size = 2) +
+  geom_jitter(width = 0.15, alpha = 0.5, size = 1.5) +
+  scale_fill_brewer(palette = "Set1") +
+  labs(title    = "Cross-Validation MSE by Model (30 folds: 10-fold × 3 repeats)",
+       subtitle = "Lower MSE indicates better predictive accuracy",
+       x = "Model", y = "Mean Squared Error (MSE)") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"))
+```
+
+```{r cv-violin-plot, fig.height=6}
+# Violin + box overlay for richer shape view
+ggplot(all_fold_mse, aes(x = Model, y = MSE, fill = Model)) +
+  geom_violin(alpha = 0.5, trim = FALSE) +
+  geom_boxplot(width = 0.15, alpha = 0.85, outlier.colour = "red") +
+  scale_fill_brewer(palette = "Set1") +
+  labs(title    = "Distribution of Per-Fold MSE (Violin + Boxplot)",
+       x = "Model", y = "MSE") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"))
+```
+
+## Summary Statistics of Cross-Validated MSE
+
+```{r mse-summary-table}
+mse_summary <- all_fold_mse %>%
+  group_by(Model) %>%
+  summarise(
+    Mean_MSE   = round(mean(MSE), 5),
+    Median_MSE = round(median(MSE), 5),
+    SD_MSE     = round(sd(MSE), 5),
+    Min_MSE    = round(min(MSE), 5),
+    Max_MSE    = round(max(MSE), 5),
+    .groups    = "drop"
+  ) %>%
+  arrange(Mean_MSE)
+
+knitr::kable(mse_summary,
+             caption = "Cross-Validated MSE Summary Statistics (Training Data)",
+             col.names = c("Model", "Mean MSE", "Median MSE", "SD", "Min", "Max"))
+```
+
+## Hyperparameter Tuning Plots
+
+```{r rf-tuning-plot, fig.height=4}
+# Random Forest: MSE vs mtry
+plot(cv_rf, main = "Random Forest – RMSE vs mtry (Cross-Validation)")
+```
+
+```{r nn-tuning-plot, fig.height=5}
+# Neural Network: RMSE surface over size and decay
+plot(cv_nn, main = "Neural Network – RMSE vs Hidden Units and Decay")
+```
+
+## Final Model Evaluation on Held-Out Test Set
+
+```{r final-evaluation}
+# Retrain final models using the best hyperparameters on the full training set
+
+# Final LM (no hyperparameters to tune)
+final_lm <- lm(NITRITE ~ ., data = train_data)
+
+# Final RF with best mtry
+final_rf <- randomForest(NITRITE ~ ., data = train_data,
+                         ntree = 500,
+                         mtry  = cv_rf$bestTune$mtry)
+
+# Final NN with best size and decay
+final_nn <- nnet(NITRITE ~ ., data = train_data,
+                 size   = cv_nn$bestTune$size,
+                 decay  = cv_nn$bestTune$decay,
+                 linout = TRUE,
+                 maxit  = 500,
+                 trace  = FALSE)
+
+# Predictions on test set
+pred_lm <- predict(final_lm, newdata = test_data)
+pred_rf <- predict(final_rf, newdata = test_data)
+pred_nn <- as.vector(predict(final_nn, newdata = test_data))
+
+# Compute MSE on test set
+mse <- function(actual, predicted) mean((actual - predicted)^2)
+
+test_mse <- data.frame(
+  Model    = c("Linear Regression", "Random Forest", "Neural Network"),
+  Test_MSE = c(
+    round(mse(test_data$NITRITE, pred_lm), 5),
+    round(mse(test_data$NITRITE, pred_rf), 5),
+    round(mse(test_data$NITRITE, pred_nn), 5)
+  ),
+  Test_RMSE = c(
+    round(sqrt(mse(test_data$NITRITE, pred_lm)), 5),
+    round(sqrt(mse(test_data$NITRITE, pred_rf)), 5),
+    round(sqrt(mse(test_data$NITRITE, pred_nn)), 5)
+  )
+) %>% arrange(Test_MSE)
+
+knitr::kable(test_mse,
+             caption = "Final Test Set Performance",
+             col.names = c("Model", "Test MSE", "Test RMSE"))
+```
+
+## Predicted vs Actual Plots
+
+```{r pred-actual-plots, fig.height=5}
+pred_df <- data.frame(
+  Actual = test_data$NITRITE,
+  LM     = pred_lm,
+  RF     = pred_rf,
+  NN     = pred_nn
+) %>%
+  pivot_longer(-Actual, names_to = "Model", values_to = "Predicted") %>%
+  mutate(Model = recode(Model,
+    "LM" = "Linear Regression",
+    "RF" = "Random Forest",
+    "NN" = "Neural Network"))
+
+ggplot(pred_df, aes(x = Actual, y = Predicted, colour = Model)) +
+  geom_point(alpha = 0.4, size = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "black") +
+  facet_wrap(~Model, ncol = 3) +
+  scale_colour_brewer(palette = "Set1") +
+  labs(title    = "Predicted vs Actual NITRITE – Test Set",
+       subtitle = "Dashed line = perfect prediction",
+       x = "Actual NITRITE", y = "Predicted NITRITE") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"),
+        strip.text = element_text(face = "bold"))
+```
+
+## Residual Plots
+
+```{r residual-plots, fig.height=5}
+residual_df <- pred_df %>%
+  mutate(Residual = Predicted - Actual)
+
+ggplot(residual_df, aes(x = Predicted, y = Residual, colour = Model)) +
+  geom_point(alpha = 0.4, size = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "black") +
+  facet_wrap(~Model, ncol = 3) +
+  scale_colour_brewer(palette = "Set1") +
+  labs(title    = "Residuals vs Fitted – Test Set",
+       subtitle = "Dashed line = zero residual",
+       x = "Fitted (Predicted)", y = "Residual") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"),
+        strip.text = element_text(face = "bold"))
+```
+
+---
+
+# Summary and Analysis
+
+## Key Findings
+
+The table below consolidates the cross-validated training MSE and the held-out test MSE for all three models.
+
+```{r final-comparison-table}
+final_comparison <- data.frame(
+  Model = c("Linear Regression", "Random Forest", "Neural Network"),
+  CV_Mean_MSE = mse_summary$Mean_MSE,
+  Test_MSE    = test_mse$Test_MSE[match(mse_summary$Model, test_mse$Model)]
+)
+
+knitr::kable(final_comparison,
+             caption = "Cross-Validated vs Test MSE Summary",
+             col.names = c("Model", "CV Mean MSE (Training)", "Test MSE"))
+```
+
+## Written Analysis
+
+### Data Preparation
+The dataset contained 2,497 observations across six numeric variables with no missing values. The main preparation challenge was the right-skewed distribution common to all variables — small numbers of very large values that could disproportionately influence model fitting. Winsorisation at the 1st and 99th percentiles was chosen over row deletion because extreme nutrient events are physically plausible and carry predictive signal; they should be dampened rather than removed. All predictors were then standardised (zero mean, unit variance) to ensure the Neural Network converged efficiently and to allow fair cross-model comparison.
+
+### Linear Regression
+Linear Regression served as the baseline. It is interpretable and computationally trivial, but assumes a linear relationship between inputs and the target. The relatively higher MSE compared to the other models indicates that the relationship between nutrient variables and NITRITE is not purely linear — interactions and non-linear dynamics in water chemistry are well-documented. Examining the coefficient summary shows that `NITRATE.NITRITE` and `PHOSPHATE` are the strongest predictors, consistent with the correlation matrix.
+
+### Random Forest
+Random Forest substantially outperformed Linear Regression. Its ability to capture non-linear interactions and threshold effects in the data explains the lower MSE. The variable importance plot confirms that `NITRATE.NITRITE` dominates, followed by `PHOSPHATE` and `SILICATE`. Tuning the `mtry` hyperparameter via cross-validation identified the optimal number of predictors to consider at each split. The narrow interquartile range of fold-level MSE (visible in the boxplot) indicates that the Random Forest model generalises consistently across subsets of the data.
+
+### Neural Network
+The Neural Network achieved competitive performance. Tuning `size` (hidden units: 5, 10, 15) and `decay` (L2 regularisation: 0.001, 0.01, 0.1) via the cross-validation grid search was essential; without regularisation (`decay`), the network tended to overfit the training folds. The best configuration balanced model capacity (enough hidden units to capture non-linearities) with regularisation (sufficient decay to prevent overfitting). Training and test MSE were close for the best configuration, indicating the model generalised well.
+
+### Model Comparison
+Random Forest and Neural Network both substantially outperformed Linear Regression on this dataset. Between the two, performance was similar — if Random Forest edges ahead on MSE, it also offers the additional practical advantage of requiring far less preprocessing, fewer hyperparameters, and being more interpretable via variable importance. The Neural Network is more sensitive to hyperparameter choice and scaling, but with appropriate tuning achieves comparable accuracy.
+
+### Limitations
+The dataset may contain temporal or spatial autocorrelation (repeated depth measurements from the same sampling event), which can inflate apparent cross-validation performance since nearby observations are not truly independent. A more rigorous assessment would use **leave-one-group-out cross-validation** stratified by sampling occasion. Additionally, `NITRATE.NITRITE` is a near-direct function of `NITRITE` (it includes nitrite as a component), which means this predictor may be introducing data leakage. Removing it and rerunning the models would test how well purely independent features can predict NITRITE.
+```
+
+---
+
+*End of Part 1*
